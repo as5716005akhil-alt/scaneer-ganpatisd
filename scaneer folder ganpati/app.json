@@ -1,0 +1,57 @@
+{
+  "expo": {
+    "name": "Ganpati's India Scanner",
+    "slug": "ganpatis-scanner",
+    "version": "1.0.1",
+    "orientation": "portrait",
+    "icon": "./logo.png",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "image": "./logo.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#5C4A38"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.ganpatis.scanner"
+    },
+    "newArchEnabled": true,
+    "android": {
+      "package": "com.ganpatis.scanner",
+      "versionCode": 2,
+      "usesCleartextTraffic": true,
+      "newArchEnabled": true,
+      "blockedPermissions": [],
+      "adaptiveIcon": {
+        "backgroundColor": "#5C4A38",
+        "foregroundImage": "./logo.png"
+      },
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.INTERNET",
+        "android.permission.RECORD_AUDIO"
+      ]
+    },
+    "web": {
+      "favicon": "./logo.png"
+    },
+    "plugins": [
+      "expo-asset",
+      "expo-font",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Ganpati Scanner to access your camera to scan product tags."
+        }
+      ],
+      "./plugins/withCleartextTraffic"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "d78942c4-7ce1-470c-b05e-97f1aa52aeed"
+      }
+    }
+  }
+}
