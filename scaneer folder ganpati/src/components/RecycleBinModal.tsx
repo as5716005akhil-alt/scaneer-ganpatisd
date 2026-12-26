@@ -35,37 +35,11 @@ interface RecycleBinModalProps {
   onCountChanged?: (count: number) => void;
 }
 
-const confirmAction = (
-  title: string,
-  message: string,
-  confirmText: string,
-  onConfirm: () => Promise<void> | void
-) => {
-  if (Platform.OS === 'web') {
-    const ok = typeof window !== 'undefined' ? window.confirm(`${title}\n\n${message}`) : true;
-    if (ok) void onConfirm();
-    return;
-  }
-
-  Alert.alert(title, message, [
-    { text: 'Cancel', style: 'cancel' },
-    {
-      text: confirmText,
-      style: 'destructive',
-      onPress: () => {
-        void onConfirm();
-      },
-    },
-  ]);
-};
-
-const notifyUser = (title: string, message: string) => {
-  if (Platform.OS === 'web') {
-    if (typeof window !== 'undefined') window.alert(`${title}: ${message}`);
-    return;
-  }
-  Alert.alert(title, message);
-};
+type PendingAction =
+  | { type: 'deleteOne'; item: DeletedProductCard }
+  | { type: 'emptyBin' }
+  | { type: 'restoreAll' }
+  | null;
 
 export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
   visible,
@@ -77,9 +51,13 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
   const { moderateScale, bottomContentInset } = useResponsive();
   const [deletedCards, setDeletedCards] = useState<DeletedProductCard[]>([]);
   const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingAction>(null);
 
   useEffect(() => {
     if (visible) {
+      setStatusBanner(null);
       loadBin();
       if (Platform.OS !== 'web') {
         const onBackPress = () => {
@@ -107,97 +85,75 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
     try {
       const activeCards = await getStoredCards(companyId);
       await deleteCardsFromCloud(activeCards, companyId);
-      return { ok: true as const };
+      return true;
     } catch (err) {
       console.warn('Cloud delete sync failed:', err, deletedIds);
-      return { ok: false as const, error: err };
+      return false;
+    }
+  };
+
+  const showNotice = (msg: string) => {
+    setStatusBanner(msg);
+    if (Platform.OS !== 'web') {
+      Alert.alert('Recycle Bin', msg);
     }
   };
 
   const handleRestoreItem = async (item: DeletedProductCard) => {
+    if (busy) return;
+    setBusy(true);
     try {
       const res = await restoreFromRecycleBin([item.id], companyId);
       setDeletedCards(res.remainingBin);
       if (onCountChanged) onCountChanged(res.remainingBin.length);
       if (onItemsRestored) onItemsRestored();
-      notifyUser('Restored', `"${item.title}" restored to active inventory.`);
+      showNotice(`"${item.title}" restored to active inventory.`);
     } catch {
-      notifyUser('Error', 'Failed to restore item.');
+      showNotice('Failed to restore item.');
+    } finally {
+      setBusy(false);
     }
   };
 
-  const handlePermanentDeleteItem = (item: DeletedProductCard) => {
-    confirmAction(
-      'Permanent Deletion',
-      `Are you sure you want to permanently delete "${item.title}"? This will also remove it from cloud/portal.`,
-      'Delete Permanently',
-      async () => {
-        try {
-          const remaining = await permanentlyDeleteFromRecycleBin([item.id], companyId);
-          setDeletedCards(remaining);
-          if (onCountChanged) onCountChanged(remaining.length);
+  const executePendingAction = async () => {
+    if (!pendingAction || busy) return;
+    const action = pendingAction;
+    setPendingAction(null);
+    setBusy(true);
 
-          const syncRes = await syncActiveInventoryToCloud([item.id]);
-          if (!syncRes.ok) {
-            notifyUser(
-              'Deleted Locally',
-              `"${item.title}" bin se hat gaya, lekin cloud sync fail hua. Network/API check karein.`
-            );
-          }
-        } catch {
-          notifyUser('Error', 'Permanent delete failed.');
-        }
+    try {
+      if (action.type === 'deleteOne') {
+        const remaining = await permanentlyDeleteFromRecycleBin([action.item.id], companyId);
+        setDeletedCards(remaining);
+        if (onCountChanged) onCountChanged(remaining.length);
+        const synced = await syncActiveInventoryToCloud([action.item.id]);
+        showNotice(
+          synced
+            ? `"${action.item.title}" permanently deleted.`
+            : `"${action.item.title}" bin se hat gaya, cloud sync pending.`
+        );
+      } else if (action.type === 'emptyBin') {
+        const ids = deletedCards.map((c) => c.id);
+        await emptyRecycleBin(companyId);
+        setDeletedCards([]);
+        if (onCountChanged) onCountChanged(0);
+        const synced = await syncActiveInventoryToCloud(ids);
+        showNotice(
+          synced ? 'Recycle Bin emptied.' : 'Local bin clear ho gaya, cloud sync pending.'
+        );
+      } else if (action.type === 'restoreAll') {
+        const allIds = deletedCards.map((c) => c.id);
+        const res = await restoreFromRecycleBin(allIds, companyId);
+        setDeletedCards(res.remainingBin);
+        if (onCountChanged) onCountChanged(res.remainingBin.length);
+        if (onItemsRestored) onItemsRestored();
+        showNotice(`Restored ${res.restoredCards.length} item(s).`);
       }
-    );
-  };
-
-  const handleRestoreAll = () => {
-    if (deletedCards.length === 0) return;
-    confirmAction(
-      'Restore All Items',
-      `Restore all ${deletedCards.length} product(s) back to active inventory?`,
-      'Restore All',
-      async () => {
-        try {
-          const allIds = deletedCards.map((c) => c.id);
-          const res = await restoreFromRecycleBin(allIds, companyId);
-          setDeletedCards(res.remainingBin);
-          if (onCountChanged) onCountChanged(res.remainingBin.length);
-          if (onItemsRestored) onItemsRestored();
-          notifyUser('Success', `Restored ${res.restoredCards.length} item(s) to catalog!`);
-        } catch {
-          notifyUser('Error', 'Failed to restore items.');
-        }
-      }
-    );
-  };
-
-  const handleEmptyBin = () => {
-    if (deletedCards.length === 0) return;
-    const idsToDelete = deletedCards.map((c) => c.id);
-
-    confirmAction(
-      'Empty Recycle Bin',
-      `Permanently delete all ${deletedCards.length} item(s) from device and sync cloud?`,
-      'Empty Bin',
-      async () => {
-        try {
-          await emptyRecycleBin(companyId);
-          setDeletedCards([]);
-          if (onCountChanged) onCountChanged(0);
-
-          const syncRes = await syncActiveInventoryToCloud(idsToDelete);
-          if (!syncRes.ok) {
-            notifyUser(
-              'Bin Emptied Locally',
-              'Local bin clear ho gaya, lekin cloud sync fail hua.'
-            );
-          }
-        } catch {
-          notifyUser('Error', 'Failed to empty recycle bin.');
-        }
-      }
-    );
+    } catch {
+      showNotice('Action failed. Please try again.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const companyInfo = getCompanyInfo(companyId);
@@ -271,6 +227,7 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
             <TouchableOpacity
               style={styles.restoreBtn}
               onPress={() => handleRestoreItem(item)}
+              disabled={busy}
               activeOpacity={0.7}
             >
               <Ionicons name="arrow-undo-outline" size={13} color="#5C4A38" />
@@ -279,7 +236,8 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
 
             <TouchableOpacity
               style={styles.deletePermanentlyBtn}
-              onPress={() => handlePermanentDeleteItem(item)}
+              onPress={() => setPendingAction({ type: 'deleteOne', item })}
+              disabled={busy}
               activeOpacity={0.7}
             >
               <Ionicons name="trash-outline" size={13} color="#DC2626" />
@@ -312,11 +270,18 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
           </TouchableOpacity>
         </View>
 
+        {statusBanner ? (
+          <View style={styles.banner}>
+            <Text style={styles.bannerText}>{statusBanner}</Text>
+          </View>
+        ) : null}
+
         {deletedCards.length > 0 && (
           <View style={styles.toolbar}>
             <TouchableOpacity
               style={styles.toolbarBtn}
-              onPress={handleRestoreAll}
+              onPress={() => setPendingAction({ type: 'restoreAll' })}
+              disabled={busy}
               activeOpacity={0.7}
             >
               <Ionicons name="arrow-undo-circle-outline" size={15} color="#5C4A38" />
@@ -325,7 +290,8 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
 
             <TouchableOpacity
               style={[styles.toolbarBtn, styles.toolbarBtnDanger]}
-              onPress={handleEmptyBin}
+              onPress={() => setPendingAction({ type: 'emptyBin' })}
+              disabled={busy}
               activeOpacity={0.7}
             >
               <Ionicons name="trash" size={15} color="#DC2626" />
@@ -361,16 +327,59 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
             }
           />
         )}
+
+        <Modal
+          visible={pendingAction !== null}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setPendingAction(null)}
+        >
+          <View style={styles.confirmBackdrop}>
+            <View style={styles.confirmBox}>
+              <Text style={styles.confirmTitle}>
+                {pendingAction?.type === 'emptyBin'
+                  ? 'Empty Recycle Bin'
+                  : pendingAction?.type === 'restoreAll'
+                    ? 'Restore All Items'
+                    : 'Permanent Deletion'}
+              </Text>
+              <Text style={styles.confirmMsg}>
+                {pendingAction?.type === 'emptyBin'
+                  ? `Permanently delete all ${deletedCards.length} item(s) and sync cloud?`
+                  : pendingAction?.type === 'restoreAll'
+                    ? `Restore all ${deletedCards.length} item(s) back to active inventory?`
+                    : `Permanently delete "${pendingAction?.item?.title || ''}"?`}
+              </Text>
+              <View style={styles.confirmActions}>
+                <TouchableOpacity
+                  style={styles.confirmCancel}
+                  onPress={() => setPendingAction(null)}
+                >
+                  <Text style={styles.confirmCancelText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.confirmOk,
+                    pendingAction?.type === 'restoreAll' && styles.confirmOkNeutral,
+                  ]}
+                  onPress={executePendingAction}
+                  disabled={busy}
+                >
+                  <Text style={styles.confirmOkText}>
+                    {pendingAction?.type === 'restoreAll' ? 'Restore' : 'Delete'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
       </SafeAreaView>
     </Modal>
   );
 };
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#EDE5DA',
-  },
+  container: { flex: 1, backgroundColor: '#EDE5DA' },
   header: {
     backgroundColor: '#5C4A38',
     flexDirection: 'row',
@@ -379,25 +388,18 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 14,
   },
-  headerLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    flex: 1,
+  headerLeft: { flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 },
+  headerTitle: { color: '#FFFFFF', fontWeight: '900', letterSpacing: 0.5 },
+  headerSubtitle: { color: '#DDD0C2', fontSize: 10, marginTop: 1 },
+  closeBtn: { padding: 4 },
+  banner: {
+    backgroundColor: '#FFFBEB',
+    borderBottomWidth: 1,
+    borderColor: '#FDE68A',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
   },
-  headerTitle: {
-    color: '#FFFFFF',
-    fontWeight: '900',
-    letterSpacing: 0.5,
-  },
-  headerSubtitle: {
-    color: '#DDD0C2',
-    fontSize: 10,
-    marginTop: 1,
-  },
-  closeBtn: {
-    padding: 4,
-  },
+  bannerText: { color: '#92400E', fontSize: 11.5, fontWeight: '700' },
   toolbar: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -420,24 +422,10 @@ const styles = StyleSheet.create({
     borderColor: '#C9B9A8',
     gap: 5,
   },
-  toolbarBtnDanger: {
-    backgroundColor: '#FEF2F2',
-    borderColor: '#FECACA',
-  },
-  toolbarBtnTextRestore: {
-    fontSize: 11.5,
-    fontWeight: '800',
-    color: '#5C4A38',
-  },
-  toolbarBtnTextDanger: {
-    fontSize: 11.5,
-    fontWeight: '800',
-    color: '#DC2626',
-  },
-  listContent: {
-    padding: 12,
-    gap: 10,
-  },
+  toolbarBtnDanger: { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
+  toolbarBtnTextRestore: { fontSize: 11.5, fontWeight: '800', color: '#5C4A38' },
+  toolbarBtnTextDanger: { fontSize: 11.5, fontWeight: '800', color: '#DC2626' },
+  listContent: { padding: 12, gap: 10 },
   cardItem: {
     flexDirection: 'row',
     backgroundColor: '#F8F3EE',
@@ -446,11 +434,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#C9B9A8',
     gap: 10,
-    elevation: 2,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.05,
-    shadowRadius: 4,
   },
   thumbnailBox: {
     width: 80,
@@ -459,32 +442,11 @@ const styles = StyleSheet.create({
     backgroundColor: '#EDE5DA',
     overflow: 'hidden',
   },
-  thumbnailImg: {
-    width: '100%',
-    height: '100%',
-  },
-  noThumbnail: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  infoCol: {
-    flex: 1,
-    justifyContent: 'space-between',
-    gap: 4,
-  },
-  titleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 6,
-  },
-  cardTitle: {
-    fontSize: 12.5,
-    fontWeight: '800',
-    color: '#5C4A38',
-    flex: 1,
-  },
+  thumbnailImg: { width: '100%', height: '100%' },
+  noThumbnail: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  infoCol: { flex: 1, justifyContent: 'space-between', gap: 4 },
+  titleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+  cardTitle: { fontSize: 12.5, fontWeight: '800', color: '#5C4A38', flex: 1 },
   daysLeftBadge: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -493,44 +455,15 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
     borderRadius: 6,
   },
-  daysNormal: {
-    backgroundColor: '#FEF3C7',
-  },
-  daysUrgent: {
-    backgroundColor: '#FEE2E2',
-  },
-  daysLeftText: {
-    fontSize: 9.5,
-    fontWeight: '800',
-    color: '#92400E',
-  },
-  daysUrgentText: {
-    color: '#991B1B',
-  },
-  metaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  metaText: {
-    fontSize: 9.5,
-    color: '#7D6450',
-  },
-  metaBold: {
-    fontWeight: '800',
-    color: '#5C4A38',
-  },
-  priceRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  priceText: {
-    fontSize: 12,
-    fontWeight: '900',
-    color: '#16A34A',
-  },
+  daysNormal: { backgroundColor: '#FEF3C7' },
+  daysUrgent: { backgroundColor: '#FEE2E2' },
+  daysLeftText: { fontSize: 9.5, fontWeight: '800', color: '#92400E' },
+  daysUrgentText: { color: '#991B1B' },
+  metaRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 },
+  metaText: { fontSize: 9.5, color: '#7D6450' },
+  metaBold: { fontWeight: '800', color: '#5C4A38' },
+  priceRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  priceText: { fontSize: 12, fontWeight: '900', color: '#16A34A' },
   categoryText: {
     fontSize: 9.5,
     fontWeight: '700',
@@ -540,12 +473,7 @@ const styles = StyleSheet.create({
     paddingVertical: 1.5,
     borderRadius: 4,
   },
-  actionsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginTop: 3,
-  },
+  actionsRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 3 },
   restoreBtn: {
     flex: 1,
     flexDirection: 'row',
@@ -558,11 +486,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#C9B9A8',
   },
-  restoreBtnText: {
-    fontSize: 10.5,
-    fontWeight: '800',
-    color: '#5C4A38',
-  },
+  restoreBtnText: { fontSize: 10.5, fontWeight: '800', color: '#5C4A38' },
   deletePermanentlyBtn: {
     flex: 1,
     flexDirection: 'row',
@@ -575,16 +499,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#FECACA',
   },
-  deletePermanentlyBtnText: {
-    fontSize: 10.5,
-    fontWeight: '800',
-    color: '#DC2626',
-  },
-  centerBox: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  deletePermanentlyBtnText: { fontSize: 10.5, fontWeight: '800', color: '#DC2626' },
+  centerBox: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   emptyContainer: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -601,15 +517,33 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginBottom: 6,
   },
-  emptyTitle: {
-    fontSize: 15,
-    fontWeight: '800',
-    color: '#5C4A38',
-  },
+  emptyTitle: { fontSize: 15, fontWeight: '800', color: '#5C4A38' },
   emptySubtitle: {
     fontSize: 11.5,
     color: 'rgba(61, 46, 32, 0.65)',
     textAlign: 'center',
     lineHeight: 16,
   },
+  confirmBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  confirmBox: {
+    backgroundColor: '#F8F3EE',
+    borderRadius: 14,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: '#C9B9A8',
+    gap: 10,
+  },
+  confirmTitle: { fontSize: 15, fontWeight: '900', color: '#5C4A38' },
+  confirmMsg: { fontSize: 12.5, color: '#3D2E20', lineHeight: 18 },
+  confirmActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 10, marginTop: 6 },
+  confirmCancel: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 8, backgroundColor: '#EDE5DA' },
+  confirmCancelText: { fontWeight: '800', color: '#5C4A38' },
+  confirmOk: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 8, backgroundColor: '#DC2626' },
+  confirmOkNeutral: { backgroundColor: '#5C4A38' },
+  confirmOkText: { fontWeight: '800', color: '#FFFFFF' },
 });
