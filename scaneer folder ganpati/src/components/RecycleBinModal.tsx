@@ -11,6 +11,7 @@ import {
   Alert,
   ActivityIndicator,
   BackHandler,
+  Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { getCompanyInfo, type CompanyId } from '../lib/companies';
@@ -34,6 +35,38 @@ interface RecycleBinModalProps {
   onCountChanged?: (count: number) => void;
 }
 
+const confirmAction = (
+  title: string,
+  message: string,
+  confirmText: string,
+  onConfirm: () => Promise<void> | void
+) => {
+  if (Platform.OS === 'web') {
+    const ok = typeof window !== 'undefined' ? window.confirm(`${title}\n\n${message}`) : true;
+    if (ok) void onConfirm();
+    return;
+  }
+
+  Alert.alert(title, message, [
+    { text: 'Cancel', style: 'cancel' },
+    {
+      text: confirmText,
+      style: 'destructive',
+      onPress: () => {
+        void onConfirm();
+      },
+    },
+  ]);
+};
+
+const notifyUser = (title: string, message: string) => {
+  if (Platform.OS === 'web') {
+    if (typeof window !== 'undefined') window.alert(`${title}: ${message}`);
+    return;
+  }
+  Alert.alert(title, message);
+};
+
 export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
   visible,
   companyId,
@@ -48,29 +81,36 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
   useEffect(() => {
     if (visible) {
       loadBin();
-      const onBackPress = () => {
-        onClose();
-        return true;
-      };
-      const sub = BackHandler.addEventListener('hardwareBackPress', onBackPress);
-      return () => sub.remove();
+      if (Platform.OS !== 'web') {
+        const onBackPress = () => {
+          onClose();
+          return true;
+        };
+        const sub = BackHandler.addEventListener('hardwareBackPress', onBackPress);
+        return () => sub.remove();
+      }
     }
   }, [visible, companyId, onClose]);
 
   const loadBin = async () => {
     setLoading(true);
-    const items = await getRecycleBinCards(companyId);
-    setDeletedCards(items);
-    if (onCountChanged) onCountChanged(items.length);
-    setLoading(false);
+    try {
+      const items = await getRecycleBinCards(companyId);
+      setDeletedCards(items);
+      if (onCountChanged) onCountChanged(items.length);
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const syncActiveInventoryToCloud = async () => {
+  const syncActiveInventoryToCloud = async (deletedIds?: string[]) => {
     try {
       const activeCards = await getStoredCards(companyId);
       await deleteCardsFromCloud(activeCards, companyId);
-    } catch {
-      // Keep local bin action complete even if offline
+      return { ok: true as const };
+    } catch (err) {
+      console.warn('Cloud delete sync failed:', err, deletedIds);
+      return { ok: false as const, error: err };
     }
   };
 
@@ -80,72 +120,83 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
       setDeletedCards(res.remainingBin);
       if (onCountChanged) onCountChanged(res.remainingBin.length);
       if (onItemsRestored) onItemsRestored();
-      Alert.alert('Restored', `"${item.title}" restored to active inventory.`);
-    } catch (e) {
-      Alert.alert('Error', 'Failed to restore item.');
+      notifyUser('Restored', `"${item.title}" restored to active inventory.`);
+    } catch {
+      notifyUser('Error', 'Failed to restore item.');
     }
   };
 
   const handlePermanentDeleteItem = (item: DeletedProductCard) => {
-    Alert.alert(
+    confirmAction(
       'Permanent Deletion',
       `Are you sure you want to permanently delete "${item.title}"? This will also remove it from cloud/portal.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete Permanently',
-          style: 'destructive',
-          onPress: async () => {
-            const remaining = await permanentlyDeleteFromRecycleBin([item.id], companyId);
-            setDeletedCards(remaining);
-            if (onCountChanged) onCountChanged(remaining.length);
-            await syncActiveInventoryToCloud();
-          },
-        },
-      ]
+      'Delete Permanently',
+      async () => {
+        try {
+          const remaining = await permanentlyDeleteFromRecycleBin([item.id], companyId);
+          setDeletedCards(remaining);
+          if (onCountChanged) onCountChanged(remaining.length);
+
+          const syncRes = await syncActiveInventoryToCloud([item.id]);
+          if (!syncRes.ok) {
+            notifyUser(
+              'Deleted Locally',
+              `"${item.title}" bin se hat gaya, lekin cloud sync fail hua. Network/API check karein.`
+            );
+          }
+        } catch {
+          notifyUser('Error', 'Permanent delete failed.');
+        }
+      }
     );
   };
 
   const handleRestoreAll = () => {
     if (deletedCards.length === 0) return;
-    Alert.alert(
+    confirmAction(
       'Restore All Items',
       `Restore all ${deletedCards.length} product(s) back to active inventory?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Restore All',
-          onPress: async () => {
-            const allIds = deletedCards.map((c) => c.id);
-            const res = await restoreFromRecycleBin(allIds, companyId);
-            setDeletedCards(res.remainingBin);
-            if (onCountChanged) onCountChanged(res.remainingBin.length);
-            if (onItemsRestored) onItemsRestored();
-            Alert.alert('Success', `Restored ${res.restoredCards.length} item(s) to catalog!`);
-          },
-        },
-      ]
+      'Restore All',
+      async () => {
+        try {
+          const allIds = deletedCards.map((c) => c.id);
+          const res = await restoreFromRecycleBin(allIds, companyId);
+          setDeletedCards(res.remainingBin);
+          if (onCountChanged) onCountChanged(res.remainingBin.length);
+          if (onItemsRestored) onItemsRestored();
+          notifyUser('Success', `Restored ${res.restoredCards.length} item(s) to catalog!`);
+        } catch {
+          notifyUser('Error', 'Failed to restore items.');
+        }
+      }
     );
   };
 
   const handleEmptyBin = () => {
     if (deletedCards.length === 0) return;
-    Alert.alert(
+    const idsToDelete = deletedCards.map((c) => c.id);
+
+    confirmAction(
       'Empty Recycle Bin',
       `Permanently delete all ${deletedCards.length} item(s) from device and sync cloud?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Empty Bin',
-          style: 'destructive',
-          onPress: async () => {
-            await emptyRecycleBin(companyId);
-            setDeletedCards([]);
-            if (onCountChanged) onCountChanged(0);
-            await syncActiveInventoryToCloud();
-          },
-        },
-      ]
+      'Empty Bin',
+      async () => {
+        try {
+          await emptyRecycleBin(companyId);
+          setDeletedCards([]);
+          if (onCountChanged) onCountChanged(0);
+
+          const syncRes = await syncActiveInventoryToCloud(idsToDelete);
+          if (!syncRes.ok) {
+            notifyUser(
+              'Bin Emptied Locally',
+              'Local bin clear ho gaya, lekin cloud sync fail hua.'
+            );
+          }
+        } catch {
+          notifyUser('Error', 'Failed to empty recycle bin.');
+        }
+      }
     );
   };
 
