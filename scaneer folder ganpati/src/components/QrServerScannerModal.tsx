@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   StyleSheet,
   Text,
@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   Alert,
   BackHandler,
+  Platform,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { Ionicons } from '@expo/vector-icons';
@@ -26,18 +27,35 @@ export const QrServerScannerModal: React.FC<QrServerScannerModalProps> = ({
   onClose,
   onServerScanned,
 }) => {
-  const { isSmallScreen, moderateScale } = useResponsive();
+  const { moderateScale } = useResponsive();
   const [permission, requestPermission] = useCameraPermissions();
   const [scanned, setScanned] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+
+  const handleRequestCamera = useCallback(async () => {
+    setCameraError(null);
+    try {
+      const res = await requestPermission();
+      if (!res?.granted) {
+        setCameraError(
+          Platform.OS === 'web'
+            ? 'Browser camera permission blocked/unavailable. Use "Enter IP Manually" or check site settings.'
+            : 'Camera permission was not granted.'
+        );
+      }
+    } catch {
+      setCameraError('Could not access camera. Use "Enter IP Manually".');
+    }
+  }, [requestPermission]);
 
   useEffect(() => {
-    if (visible) {
-      if (!permission?.granted) {
-        requestPermission();
-      }
-      setScanned(false);
+    if (!visible) return;
+    setScanned(false);
+    setTorchOn(false);
+    setCameraError(null);
 
+    if (Platform.OS !== 'web') {
       const onBackPress = () => {
         onClose();
         return true;
@@ -47,6 +65,15 @@ export const QrServerScannerModal: React.FC<QrServerScannerModalProps> = ({
     }
   }, [visible, onClose]);
 
+  const notifyInvalid = (title: string, message: string) => {
+    if (Platform.OS === 'web') {
+      setCameraError(`${title}: ${message}`);
+      setScanned(false);
+      return;
+    }
+    Alert.alert(title, message, [{ text: 'Scan Again', onPress: () => setScanned(false) }]);
+  };
+
   const handleBarcodeScanned = ({ data }: { data: string }) => {
     if (scanned || !data) return;
     setScanned(true);
@@ -54,39 +81,39 @@ export const QrServerScannerModal: React.FC<QrServerScannerModalProps> = ({
     try {
       let rawUrl = data.trim();
 
-      // Check if it's a JSON payload like { url: "http://..." }
       if (rawUrl.startsWith('{') && rawUrl.endsWith('}')) {
         try {
-          const parsed = JSON.parse(rawUrl);
-          if (parsed.url || parsed.serverAddress || parsed.server) {
-            rawUrl = parsed.url || parsed.serverAddress || parsed.server;
-          }
-        } catch (_) {}
+          const parsed = JSON.parse(rawUrl) as {
+            url?: string;
+            serverAddress?: string;
+            server?: string;
+          };
+          rawUrl = parsed.url || parsed.serverAddress || parsed.server || rawUrl;
+        } catch {
+          // Non-JSON payload; keep rawUrl as-is.
+        }
       }
 
-      // Basic sanity validation
       const sanitized = sanitizeServerAddress(rawUrl);
       if (sanitized && (sanitized.startsWith('http://') || sanitized.startsWith('https://'))) {
         onServerScanned(sanitized);
         onClose();
       } else {
-        Alert.alert(
+        notifyInvalid(
           'Invalid QR Code',
-          `Scanned content is not a valid server address:\n\n${rawUrl}\n\nPlease point at the QR code in your PC terminal.`,
-          [{ text: 'Scan Again', onPress: () => setScanned(false) }]
+          `Not a valid server address: ${rawUrl}`
         );
       }
-    } catch (e: any) {
-      Alert.alert('Scan Error', 'Could not read QR code. Please try again.', [
-        { text: 'OK', onPress: () => setScanned(false) },
-      ]);
+    } catch {
+      notifyInvalid('Scan Error', 'Could not read QR code. Please try again.');
     }
   };
+
+  const canUseCamera = Boolean(permission?.granted) && !cameraError;
 
   return (
     <Modal visible={visible} animationType="slide" transparent={false} onRequestClose={onClose}>
       <SafeAreaView style={styles.container}>
-        {/* Header */}
         <View style={styles.header}>
           <View style={styles.headerTitleGroup}>
             <Ionicons name="qr-code-outline" size={20} color="#DDD0C2" />
@@ -99,20 +126,22 @@ export const QrServerScannerModal: React.FC<QrServerScannerModalProps> = ({
           </TouchableOpacity>
         </View>
 
-        {/* Instructions */}
         <View style={styles.instructionBanner}>
           <Text style={styles.instructionText}>
-            Point your camera at the QR code displayed in the <Text style={styles.boldText}>start-server.bat</Text> terminal window on your PC.
+            Point your camera at the QR code displayed in the{' '}
+            <Text style={styles.boldText}>start-server.bat</Text> terminal window on your PC.
           </Text>
         </View>
 
-        {/* Camera Viewport */}
         <View style={styles.cameraContainer}>
-          {!permission?.granted ? (
+          {!canUseCamera ? (
             <View style={styles.permissionView}>
               <Ionicons name="camera-outline" size={48} color="#C9B9A8" />
-              <Text style={styles.permissionText}>Camera permission is needed to scan the server QR code.</Text>
-              <TouchableOpacity style={styles.permissionBtn} onPress={requestPermission}>
+              <Text style={styles.permissionText}>
+                {cameraError ||
+                  'Camera permission is needed to scan the server QR code.'}
+              </Text>
+              <TouchableOpacity style={styles.permissionBtn} onPress={handleRequestCamera}>
                 <Text style={styles.permissionBtnText}>Enable Camera</Text>
               </TouchableOpacity>
             </View>
@@ -121,20 +150,18 @@ export const QrServerScannerModal: React.FC<QrServerScannerModalProps> = ({
               <CameraView
                 style={StyleSheet.absoluteFillObject}
                 facing="back"
-                enableTorch={torchOn}
+                enableTorch={Platform.OS === 'web' ? false : torchOn}
                 barcodeScannerSettings={{
                   barcodeTypes: ['qr'],
                 }}
                 onBarcodeScanned={scanned ? undefined : handleBarcodeScanned}
               />
 
-              {/* Viewfinder Target Box */}
               <View style={styles.overlay}>
                 <View style={styles.unfocusedContainer} />
                 <View style={styles.middleContainer}>
                   <View style={styles.unfocusedContainer} />
                   <View style={styles.focusedContainer}>
-                    {/* Viewfinder Corners */}
                     <View style={[styles.corner, styles.topLeft]} />
                     <View style={[styles.corner, styles.topRight]} />
                     <View style={[styles.corner, styles.bottomLeft]} />
@@ -157,16 +184,19 @@ export const QrServerScannerModal: React.FC<QrServerScannerModalProps> = ({
           )}
         </View>
 
-        {/* Footer Toolbar */}
         <View style={styles.footer}>
-          <TouchableOpacity
-            style={[styles.footerBtn, torchOn && styles.footerBtnActive]}
-            onPress={() => setTorchOn(!torchOn)}
-            activeOpacity={0.8}
-          >
-            <Ionicons name={torchOn ? 'flash' : 'flash-outline'} size={18} color="#FFFFFF" />
-            <Text style={styles.footerBtnText}>{torchOn ? 'Flash ON' : 'Flashlight'}</Text>
-          </TouchableOpacity>
+          {Platform.OS !== 'web' ? (
+            <TouchableOpacity
+              style={[styles.footerBtn, torchOn && styles.footerBtnActive]}
+              onPress={() => setTorchOn((prev) => !prev)}
+              activeOpacity={0.8}
+            >
+              <Ionicons name={torchOn ? 'flash' : 'flash-outline'} size={18} color="#FFFFFF" />
+              <Text style={styles.footerBtnText}>{torchOn ? 'Flash ON' : 'Flashlight'}</Text>
+            </TouchableOpacity>
+          ) : (
+            <View />
+          )}
 
           <TouchableOpacity style={styles.cancelBtn} onPress={onClose} activeOpacity={0.8}>
             <Text style={styles.cancelBtnText}>Enter IP Manually</Text>
@@ -178,10 +208,7 @@ export const QrServerScannerModal: React.FC<QrServerScannerModalProps> = ({
 };
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#2B1E14',
-  },
+  container: { flex: 1, backgroundColor: '#2B1E14' },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -192,21 +219,9 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: '#7D6450',
   },
-  headerTitleGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  headerTitle: {
-    color: '#FFFFFF',
-    fontWeight: '800',
-    letterSpacing: 0.5,
-  },
-  closeBtn: {
-    padding: 6,
-    borderRadius: 20,
-    backgroundColor: 'rgba(255, 255, 255, 0.2)',
-  },
+  headerTitleGroup: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  headerTitle: { color: '#FFFFFF', fontWeight: '800', letterSpacing: 0.5 },
+  closeBtn: { padding: 6, borderRadius: 20, backgroundColor: 'rgba(255, 255, 255, 0.2)' },
   instructionBanner: {
     backgroundColor: '#3D2E20',
     paddingHorizontal: 20,
@@ -214,36 +229,13 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: '#5C4A38',
   },
-  instructionText: {
-    color: '#EDE5DA',
-    fontSize: 13,
-    lineHeight: 18,
-    textAlign: 'center',
-  },
-  boldText: {
-    color: '#DDD0C2',
-    fontWeight: '700',
-  },
-  cameraContainer: {
-    flex: 1,
-    backgroundColor: '#000000',
-  },
-  cameraWrapper: {
-    flex: 1,
-    position: 'relative',
-  },
-  overlay: {
-    ...StyleSheet.absoluteFillObject,
-    zIndex: 10,
-  },
-  unfocusedContainer: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.65)',
-  },
-  middleContainer: {
-    flexDirection: 'row',
-    height: 260,
-  },
+  instructionText: { color: '#EDE5DA', fontSize: 13, lineHeight: 18, textAlign: 'center' },
+  boldText: { color: '#DDD0C2', fontWeight: '700' },
+  cameraContainer: { flex: 1, backgroundColor: '#000000' },
+  cameraWrapper: { flex: 1, position: 'relative' },
+  overlay: { ...StyleSheet.absoluteFillObject, zIndex: 10 },
+  unfocusedContainer: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.65)' },
+  middleContainer: { flexDirection: 'row', height: 260 },
   focusedContainer: {
     width: 260,
     height: 260,
@@ -252,36 +244,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: 'transparent',
   },
-  corner: {
-    position: 'absolute',
-    width: 28,
-    height: 28,
-    borderColor: '#DDD0C2',
-  },
-  topLeft: {
-    top: 0,
-    left: 0,
-    borderTopWidth: 4,
-    borderLeftWidth: 4,
-  },
-  topRight: {
-    top: 0,
-    right: 0,
-    borderTopWidth: 4,
-    borderRightWidth: 4,
-  },
-  bottomLeft: {
-    bottom: 0,
-    left: 0,
-    borderBottomWidth: 4,
-    borderLeftWidth: 4,
-  },
-  bottomRight: {
-    bottom: 0,
-    right: 0,
-    borderBottomWidth: 4,
-    borderRightWidth: 4,
-  },
+  corner: { position: 'absolute', width: 28, height: 28, borderColor: '#DDD0C2' },
+  topLeft: { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 4 },
+  topRight: { top: 0, right: 0, borderTopWidth: 4, borderRightWidth: 4 },
+  bottomLeft: { bottom: 0, left: 0, borderBottomWidth: 4, borderLeftWidth: 4 },
+  bottomRight: { bottom: 0, right: 0, borderBottomWidth: 4, borderRightWidth: 4 },
   laserLine: {
     width: '90%',
     height: 2,
@@ -298,35 +265,11 @@ const styles = StyleSheet.create({
     padding: 16,
     borderRadius: 12,
   },
-  connectingText: {
-    color: '#DDD0C2',
-    fontWeight: '700',
-    fontSize: 13,
-  },
-  permissionView: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 30,
-    gap: 16,
-  },
-  permissionText: {
-    color: '#C9B9A8',
-    textAlign: 'center',
-    fontSize: 14,
-    lineHeight: 20,
-  },
-  permissionBtn: {
-    backgroundColor: '#5C4A38',
-    paddingHorizontal: 20,
-    paddingVertical: 12,
-    borderRadius: 8,
-  },
-  permissionBtnText: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-    fontSize: 14,
-  },
+  connectingText: { color: '#DDD0C2', fontWeight: '700', fontSize: 13 },
+  permissionView: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 30, gap: 16 },
+  permissionText: { color: '#C9B9A8', textAlign: 'center', fontSize: 14, lineHeight: 20 },
+  permissionBtn: { backgroundColor: '#5C4A38', paddingHorizontal: 20, paddingVertical: 12, borderRadius: 8 },
+  permissionBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 14 },
   footer: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -346,21 +289,8 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: 8,
   },
-  footerBtnActive: {
-    backgroundColor: '#7D6450',
-  },
-  footerBtnText: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  cancelBtn: {
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-  },
-  cancelBtnText: {
-    color: '#DDD0C2',
-    fontSize: 13,
-    fontWeight: '600',
-  },
+  footerBtnActive: { backgroundColor: '#7D6450' },
+  footerBtnText: { color: '#FFFFFF', fontSize: 13, fontWeight: '600' },
+  cancelBtn: { paddingHorizontal: 16, paddingVertical: 10 },
+  cancelBtnText: { color: '#DDD0C2', fontSize: 13, fontWeight: '600' },
 });
