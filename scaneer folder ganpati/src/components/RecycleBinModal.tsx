@@ -58,6 +58,7 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
   useEffect(() => {
     if (visible) {
       setStatusBanner(null);
+      setPendingAction(null);
       loadBin();
       if (Platform.OS !== 'web') {
         const onBackPress = () => {
@@ -328,27 +329,22 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
           />
         )}
 
-        <Modal
-          visible={pendingAction !== null}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setPendingAction(null)}
-        >
-          <View style={styles.confirmBackdrop}>
+        {pendingAction !== null && (
+          <View style={styles.confirmOverlay}>
             <View style={styles.confirmBox}>
               <Text style={styles.confirmTitle}>
-                {pendingAction?.type === 'emptyBin'
+                {pendingAction.type === 'emptyBin'
                   ? 'Empty Recycle Bin'
-                  : pendingAction?.type === 'restoreAll'
+                  : pendingAction.type === 'restoreAll'
                     ? 'Restore All Items'
                     : 'Permanent Deletion'}
               </Text>
               <Text style={styles.confirmMsg}>
-                {pendingAction?.type === 'emptyBin'
+                {pendingAction.type === 'emptyBin'
                   ? `Permanently delete all ${deletedCards.length} item(s) and sync cloud?`
-                  : pendingAction?.type === 'restoreAll'
+                  : pendingAction.type === 'restoreAll'
                     ? `Restore all ${deletedCards.length} item(s) back to active inventory?`
-                    : `Permanently delete "${pendingAction?.item?.title || ''}"?`}
+                    : `Permanently delete "${pendingAction.item?.title || ''}"?`}
               </Text>
               <View style={styles.confirmActions}>
                 <TouchableOpacity
@@ -360,19 +356,19 @@ export const RecycleBinModal: React.FC<RecycleBinModalProps> = ({
                 <TouchableOpacity
                   style={[
                     styles.confirmOk,
-                    pendingAction?.type === 'restoreAll' && styles.confirmOkNeutral,
+                    pendingAction.type === 'restoreAll' && styles.confirmOkNeutral,
                   ]}
                   onPress={executePendingAction}
                   disabled={busy}
                 >
                   <Text style={styles.confirmOkText}>
-                    {pendingAction?.type === 'restoreAll' ? 'Restore' : 'Delete'}
+                    {pendingAction.type === 'restoreAll' ? 'Restore' : 'Delete'}
                   </Text>
                 </TouchableOpacity>
               </View>
             </View>
           </View>
-        </Modal>
+        )}
       </SafeAreaView>
     </Modal>
   );
@@ -524,13 +520,22 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     lineHeight: 16,
   },
-  confirmBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.55)',
+  confirmOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(0,0,0,0.6)',
     justifyContent: 'center',
+    alignItems: 'center',
     padding: 20,
+    zIndex: 9999,
+    elevation: 9999,
   },
   confirmBox: {
+    width: '100%',
+    maxWidth: 420,
     backgroundColor: '#F8F3EE',
     borderRadius: 14,
     padding: 18,
