@@ -899,7 +899,7 @@ export default function App() {
                     style={styles.input}
                     value={formColor}
                     onChangeText={setFormColor}
-                    //placeholder="GREEN"
+                    //placeholder="GREENN"
                     autoCapitalize="characters"
                   />
                 )}
