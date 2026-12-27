@@ -873,7 +873,7 @@ export default function App() {
                 value={formBarcode}
                 onChangeText={setFormBarcode}
                 keyboardType="number-pad"
-                placeholder="189563"
+            //   placeholder="189563"
               />
             )}
 
@@ -885,7 +885,7 @@ export default function App() {
                 style={styles.input}
                 value={formDesignNo}
                 onChangeText={setFormDesignNo}
-                placeholder="e.g. D-101"
+                //placeholder="e.g. D-101"
               />
             )}
 
@@ -899,7 +899,7 @@ export default function App() {
                     style={styles.input}
                     value={formColor}
                     onChangeText={setFormColor}
-                    placeholder="GREEN"
+                    //placeholder="GREEN"
                     autoCapitalize="characters"
                   />
                 )}
@@ -913,7 +913,7 @@ export default function App() {
                     style={styles.input}
                     value={formSize}
                     onChangeText={setFormSize}
-                    placeholder="e.g. XL, 40, Free Size"
+                   // placeholder="e.g. XL, 40, Free Size"
                     autoCapitalize="characters"
                   />
                 )}
@@ -929,7 +929,7 @@ export default function App() {
                 value={formPrice}
                 onChangeText={setFormPrice}
                 keyboardType="numeric"
-                placeholder="14830.00"
+              //  placeholder="14830.00"
               />
             )}
 
@@ -942,7 +942,7 @@ export default function App() {
                 value={formVendorNumber}
                 onChangeText={setFormVendorNumber}
                 autoCapitalize="characters"
-                placeholder="e.g. 1125 or VND-A"
+                //placeholder="e.g. 1125 or VND-A"
               />
             )}
 
