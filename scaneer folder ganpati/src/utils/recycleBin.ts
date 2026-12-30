@@ -2,6 +2,7 @@ import * as FileSystem from 'expo-file-system';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { ProductCard } from '../types/card';
 import { deleteCardImages } from './imageUtils';
+import { hasAllImagesOnCloud } from './serverStorage';
 import { getStoredCards, saveStoredCards } from './storage';
 
 export interface DeletedProductCard extends ProductCard {
@@ -40,8 +41,22 @@ export function getDaysRemaining(deletedAt: string): number {
   }
 }
 
+export async function getUnsyncedRecycleCards(
+  ids: string[] | null,
+  companyId?: string
+): Promise<DeletedProductCard[]> {
+  const binItems = await getRecycleBinCards(companyId);
+  const targetItems =
+    ids && ids.length > 0
+      ? binItems.filter((item) => ids.includes(item.id))
+      : binItems;
+
+  return targetItems.filter((card) => !hasAllImagesOnCloud(card));
+}
+
 /**
- * Gets all cards in recycle bin, silently auto-purging any items older than 60 days.
+ * Gets all cards in recycle bin.
+ * Expired (>60 days) unsynced items are kept safe instead of silently deleting media.
  */
 export async function getRecycleBinCards(companyId?: string): Promise<DeletedProductCard[]> {
   const cId = companyId || 'ganpati-textiles';
@@ -49,7 +64,6 @@ export async function getRecycleBinCards(companyId?: string): Promise<DeletedPro
 
   let parsed: DeletedProductCard[] = [];
 
-  // 1. Read from FileSystem
   try {
     const fileInfo = await FileSystem.getInfoAsync(filePath);
     if (fileInfo.exists) {
@@ -62,7 +76,6 @@ export async function getRecycleBinCards(companyId?: string): Promise<DeletedPro
     console.warn('[RecycleBin] Error reading file:', err);
   }
 
-  // 2. Fallback to AsyncStorage if file was empty
   if (!parsed || parsed.length === 0) {
     try {
       const key = getRecycleStorageKey(cId);
@@ -80,27 +93,33 @@ export async function getRecycleBinCards(companyId?: string): Promise<DeletedPro
   if (!Array.isArray(parsed)) return [];
 
   const now = Date.now();
-  const validCards: DeletedProductCard[] = [];
-  const expiredCards: DeletedProductCard[] = [];
+  const keptCards: DeletedProductCard[] = [];
+  const expiredSyncedCards: DeletedProductCard[] = [];
+  let changed = false;
 
   for (const card of parsed) {
     const delTime = new Date(card.deletedAt).getTime();
-    if (!isNaN(delTime) && now - delTime > RECYCLE_RETENTION_MS) {
-      expiredCards.push(card);
+    const isExpired = !isNaN(delTime) && now - delTime > RECYCLE_RETENTION_MS;
+
+    if (isExpired && hasAllImagesOnCloud(card)) {
+      expiredSyncedCards.push(card);
+      changed = true;
     } else {
-      validCards.push(card);
+      keptCards.push(card);
     }
   }
 
-  // Silently purge expired files
-  if (expiredCards.length > 0) {
-    for (const expired of expiredCards) {
+  if (expiredSyncedCards.length > 0) {
+    for (const expired of expiredSyncedCards) {
       await deleteCardImages(expired).catch(() => {});
     }
-    await FileSystem.writeAsStringAsync(filePath, JSON.stringify(validCards)).catch(() => {});
   }
 
-  return validCards;
+  if (changed) {
+    await FileSystem.writeAsStringAsync(filePath, JSON.stringify(keptCards)).catch(() => {});
+  }
+
+  return keptCards;
 }
 
 /**
@@ -120,7 +139,6 @@ export async function moveToRecycleBin(cards: ProductCard[], companyId?: string)
       deletedAt: nowIso,
     }));
 
-    // Filter out duplicates if already in bin
     const existingMap = new Map(existing.map((item) => [item.id, item]));
     newDeletedItems.forEach((item) => {
       existingMap.set(item.id, item);
@@ -151,12 +169,10 @@ export async function restoreFromRecycleBin(
     const remainingBin = binItems.filter((item) => !idSet.has(item.id));
 
     if (toRestore.length > 0) {
-      // 1. Add back to active inventory cards
       const activeCards = await getStoredCards(cId);
       const activeMap = new Map(activeCards.map((c) => [c.id, c]));
 
       toRestore.forEach((c) => {
-        // Strip out deletedAt property when returning to active catalog
         const { deletedAt, ...activeItem } = c;
         activeMap.set(activeItem.id, activeItem);
       });
@@ -164,7 +180,6 @@ export async function restoreFromRecycleBin(
       const updatedActive = Array.from(activeMap.values());
       await saveStoredCards(updatedActive, cId);
 
-      // 2. Save remaining recycle bin
       await FileSystem.writeAsStringAsync(filePath, JSON.stringify(remainingBin));
 
       return {
@@ -182,13 +197,24 @@ export async function restoreFromRecycleBin(
 
 /**
  * Permanently deletes specified product cards and their images from device.
+ * Blocks deletion if any card still has unsynced media unless `force = true`.
  */
 export async function permanentlyDeleteFromRecycleBin(
   ids: string[],
-  companyId?: string
+  companyId?: string,
+  force = false
 ): Promise<DeletedProductCard[]> {
   const cId = companyId || 'ganpati-textiles';
   const filePath = getRecycleFilePath(cId);
+
+  if (!force) {
+    const unsynced = await getUnsyncedRecycleCards(ids, cId);
+    if (unsynced.length > 0) {
+      throw new Error(
+        `UNSYNCED_MEDIA:${unsynced.length} item(s) ki photo abhi cloud par sync nahi hui. Pehle Sync to Cloud karo.`
+      );
+    }
+  }
 
   try {
     const binItems = await getRecycleBinCards(cId);
@@ -205,7 +231,10 @@ export async function permanentlyDeleteFromRecycleBin(
     const key = getRecycleStorageKey(cId);
     await AsyncStorage.removeItem(key).catch(() => {});
     return remaining;
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.message?.startsWith('UNSYNCED_MEDIA:')) {
+      throw error;
+    }
     console.error('[RecycleBin] Failed to permanently delete from recycle bin:', error);
     return [];
   }
@@ -213,10 +242,23 @@ export async function permanentlyDeleteFromRecycleBin(
 
 /**
  * Empties all items in the recycle bin and purges their images permanently.
+ * Blocks emptying if any card still has unsynced media unless `force = true`.
  */
-export async function emptyRecycleBin(companyId?: string): Promise<void> {
+export async function emptyRecycleBin(
+  companyId?: string,
+  force = false
+): Promise<void> {
   const cId = companyId || 'ganpati-textiles';
   const filePath = getRecycleFilePath(cId);
+
+  if (!force) {
+    const unsynced = await getUnsyncedRecycleCards(null, cId);
+    if (unsynced.length > 0) {
+      throw new Error(
+        `UNSYNCED_MEDIA:${unsynced.length} item(s) ki photo abhi cloud par sync nahi hui. Pehle Sync to Cloud karo.`
+      );
+    }
+  }
 
   try {
     const binItems = await getRecycleBinCards(cId);
@@ -228,8 +270,10 @@ export async function emptyRecycleBin(companyId?: string): Promise<void> {
     await FileSystem.writeAsStringAsync(filePath, JSON.stringify([]));
     const key = getRecycleStorageKey(cId);
     await AsyncStorage.removeItem(key).catch(() => {});
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.message?.startsWith('UNSYNCED_MEDIA:')) {
+      throw error;
+    }
     console.error('[RecycleBin] Failed to empty recycle bin:', error);
   }
 }
-
