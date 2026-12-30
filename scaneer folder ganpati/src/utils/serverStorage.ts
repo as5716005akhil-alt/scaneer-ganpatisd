@@ -34,6 +34,30 @@ export interface IncrementalExportState {
   exportedCardIds: string[];
 }
 
+export interface SyncProgressInfo {
+  done: number;
+  total: number;
+  failedCards: number;
+}
+
+function isCloudImageUrl(img: unknown): boolean {
+  return (
+    typeof img === 'string' &&
+    (img.startsWith('http://') || img.startsWith('https://'))
+  );
+}
+
+export function hasAllImagesOnCloud(card: ProductCard): boolean {
+  const imgs =
+    card.images && card.images.length > 0
+      ? card.images
+      : card.imageUrl
+      ? [card.imageUrl]
+      : [];
+  if (imgs.length === 0) return true;
+  return imgs.every(isCloudImageUrl);
+}
+
 function sanitizeCompanyId(companyId?: string): string {
   return (companyId || 'ganpati-textiles').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
 }
@@ -161,22 +185,7 @@ export function partitionCardsForExport(
   const alreadyExported: ProductCard[] = [];
 
   for (const card of cards) {
-    const cardImages =
-      card.images && card.images.length > 0
-        ? card.images
-        : card.imageUrl
-        ? [card.imageUrl]
-        : [];
-
-    const allImagesAreHttpUrls =
-      cardImages.length > 0 &&
-      cardImages.every(
-        (img) =>
-          typeof img === 'string' &&
-          (img.startsWith('http://') || img.startsWith('https://'))
-      );
-
-    if (allImagesAreHttpUrls) {
+    if (hasAllImagesOnCloud(card)) {
       alreadyExported.push(card);
     } else {
       newCards.push(card);
@@ -198,7 +207,7 @@ export async function uploadSingleImageToCloudinary(
   companySlug: string
 ): Promise<string> {
   if (!uri || typeof uri !== 'string') return '';
-  if (uri.startsWith('http://') || uri.startsWith('https://')) {
+  if (isCloudImageUrl(uri)) {
     return uri;
   }
 
@@ -247,26 +256,85 @@ async function uploadCardImagesToCloud(
       : [];
 
   const cloudUrls: string[] = [];
+  let hadFailure = false;
+
   for (const img of rawImages) {
     if (!img) continue;
-    const uploadedUrl = await uploadSingleImageToCloudinary(img, companySlug);
-    if (uploadedUrl) cloudUrls.push(uploadedUrl);
+    try {
+      const uploadedUrl = await uploadSingleImageToCloudinary(img, companySlug);
+      if (uploadedUrl) cloudUrls.push(uploadedUrl);
+    } catch {
+      hadFailure = true;
+      cloudUrls.push(img); // Keep local/original URI if upload failed
+    }
   }
 
+  if (hadFailure && cloudUrls.every((u) => !isCloudImageUrl(u))) {
+    throw new Error(`Failed to upload photos for card ${card.id}`);
+  }
+
+  const firstCloud = cloudUrls.find(isCloudImageUrl) || cloudUrls[0] || '';
   return {
     ...card,
     companyId: companySlug,
-    imageUrl: cloudUrls[0] || '',
+    imageUrl: firstCloud,
     images: cloudUrls,
   };
+}
+
+export async function uploadCardsInBatches(
+  cards: ProductCard[],
+  companySlug: string,
+  concurrency = 3,
+  onProgress?: (info: SyncProgressInfo) => void
+): Promise<{ uploaded: BrandedProductCard[]; failedIds: string[] }> {
+  const uploaded: BrandedProductCard[] = [];
+  const failedIds: string[] = [];
+  let done = 0;
+
+  for (let i = 0; i < cards.length; i += concurrency) {
+    const chunk = cards.slice(i, i + concurrency);
+    const results = await Promise.allSettled(
+      chunk.map((card) => uploadCardImagesToCloud(card, companySlug))
+    );
+
+    results.forEach((res, idx) => {
+      const original = chunk[idx];
+      done += 1;
+
+      if (res.status === 'fulfilled') {
+        const syncedCard = res.value;
+        uploaded.push(syncedCard);
+        if (!hasAllImagesOnCloud(syncedCard)) {
+          failedIds.push(original.id);
+        }
+      } else {
+        failedIds.push(original.id);
+        uploaded.push({
+          ...original,
+          companyId: companySlug,
+        });
+      }
+    });
+
+    onProgress?.({
+      done,
+      total: cards.length,
+      failedCards: failedIds.length,
+    });
+  }
+
+  return { uploaded, failedIds };
 }
 
 export async function syncLocalStorageToCloud(params?: {
   localStorageKey?: string;
   companyId?: string;
+  onProgress?: (info: SyncProgressInfo) => void;
 }): Promise<{
   success: boolean;
   syncedCount: number;
+  failedCount?: number;
   message: string;
 }> {
   try {
@@ -307,15 +375,17 @@ export async function syncLocalStorageToCloud(params?: {
       return {
         success: false,
         syncedCount: 0,
+        failedCount: 0,
         message: `No saved items found in local storage for ${cId}.`,
       };
     }
 
-    const cloudCards: BrandedProductCard[] = [];
-    for (const card of localCards) {
-      const syncedCard = await uploadCardImagesToCloud(card, cId);
-      cloudCards.push(syncedCard);
-    }
+    const { uploaded: cloudCards, failedIds } = await uploadCardsInBatches(
+      localCards,
+      cId,
+      3,
+      params?.onProgress
+    );
 
     const taggedCards = attachBrandToCards(cloudCards, cId);
     await saveStoredCards(taggedCards, cId);
@@ -343,14 +413,30 @@ export async function syncLocalStorageToCloud(params?: {
       return {
         success: false,
         syncedCount: 0,
+        failedCount: failedIds.length,
         message: `Firebase sync failed (${res.status}): ${errText}`,
       };
     }
 
+    const failedSet = new Set(failedIds);
+    const syncedCards = taggedCards.filter((c) => !failedSet.has(c.id));
+    if (syncedCards.length > 0) {
+      const prev = await getIncrementalExportState(cId);
+      const mergedIds = Array.from(
+        new Set([...(prev?.exportedCardIds ?? []), ...syncedCards.map((c) => c.id)])
+      );
+      await saveIncrementalExportState(mergedIds, cId);
+    }
+
+    const syncedCount = taggedCards.length - failedIds.length;
     return {
-      success: true,
-      syncedCount: taggedCards.length,
-      message: `${taggedCards.length} item(s) synced to cloud for ${cId}.`,
+      success: failedIds.length === 0,
+      syncedCount,
+      failedCount: failedIds.length,
+      message:
+        failedIds.length === 0
+          ? `${taggedCards.length} item(s) synced to cloud for ${cId}.`
+          : `Synced ${syncedCount}/${taggedCards.length} item(s). ${failedIds.length} photo upload(s) failed — local backup safe hai.`,
     };
   } catch (err: any) {
     return {
@@ -411,11 +497,13 @@ export async function testServerConnection(
 
 export async function exportCardsToServer(
   cards: ProductCard[],
-  companyId?: string
+  companyId?: string,
+  onProgress?: (info: SyncProgressInfo) => void
 ): Promise<{
   success: boolean;
   message: string;
   count?: number;
+  failedCount?: number;
   authRequired?: boolean;
   dateFolder?: string;
   updatedCards?: ProductCard[];
@@ -447,11 +535,12 @@ export async function exportCardsToServer(
       exportedIds
     );
 
-    const uploadedNewCards: BrandedProductCard[] = [];
-    for (const card of newCards) {
-      const synced = await uploadCardImagesToCloud(card, cId);
-      uploadedNewCards.push(synced);
-    }
+    const { uploaded: uploadedNewCards, failedIds } = await uploadCardsInBatches(
+      newCards,
+      cId,
+      3,
+      onProgress
+    );
 
     const finalCards: BrandedProductCard[] = attachBrandToCards(
       [...uploadedNewCards, ...alreadyExported],
@@ -480,15 +569,23 @@ export async function exportCardsToServer(
       };
     }
 
+    const failedSet = new Set(failedIds);
+    const newlySyncedIds = uploadedNewCards
+      .filter((c) => !failedSet.has(c.id))
+      .map((c) => c.id);
     const allExportedIds = Array.from(
-      new Set([...exportedIds, ...cardsWithPhotos.map((c) => c.id)])
+      new Set([...exportedIds, ...alreadyExported.map((c) => c.id), ...newlySyncedIds])
     );
     await saveIncrementalExportState(allExportedIds, cId);
 
     return {
-      success: true,
-      message: `${finalCards.length} product(s) and Cloudinary photos synced to Firebase for ${cId}.`,
-      count: finalCards.length,
+      success: failedIds.length === 0,
+      message:
+        failedIds.length === 0
+          ? `${finalCards.length} product(s) and Cloudinary photos synced to Firebase for ${cId}.`
+          : `Synced ${finalCards.length - failedIds.length}/${finalCards.length} product(s). ${failedIds.length} failed — local backup safe hai.`,
+      count: finalCards.length - failedIds.length,
+      failedCount: failedIds.length,
       dateFolder: new Date().toISOString().split('T')[0],
       updatedCards: finalCards,
     };
